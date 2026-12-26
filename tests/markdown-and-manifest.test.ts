@@ -37,14 +37,30 @@ test('renderMarkdown formats markdown structures and escapes XSS payloads', () =
 test('orca-plugin.json conforms to Orca manifest v2 requirements, settings, and image assets', () => {
   const manifestPath = join(ROOT_DIR, 'orca-plugin.json')
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
 
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.execution, 'trusted-worker')
+  assert.equal(manifest.version, pkg.version, 'orca-plugin.json version must match package.json')
   assert.match(manifest.id, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   assert.ok(!manifest.id.startsWith('orca-'), 'Plugin id must not use reserved orca- prefix')
   assert.equal(manifest.publisher, undefined, 'Deprecated publisher field should be omitted')
   assert.equal(manifest.pluginApi, 1)
-  assert.match(manifest.engines.orca, /^>=\d+\.\d+\.\d+$/)
+  const engineMatch = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(manifest.engines.orca)
+  assert.ok(engineMatch, 'engines.orca must be a valid >=X.Y.Z semver floor')
+
+  const hasWorkspaceWrite = (manifest.capabilities ?? []).some(
+    (cap: { kind?: string }) => cap.kind === 'workspace:write'
+  )
+  if (hasWorkspaceWrite) {
+    const [major, minor, patch] = engineMatch.slice(1).map(Number)
+    const meetsWorkspaceWriteFloor =
+      major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 248)))
+    assert.ok(
+      meetsWorkspaceWriteFloor,
+      'engines.orca must be at least >=1.4.248 when using workspace:write capability'
+    )
+  }
 
   // Settings must NOT expose repoUrl or repoBranch
   const settingKeys = (manifest.contributes.settings ?? []).map((s: { key: string }) => s.key)
