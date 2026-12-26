@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bot Soul Studio</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button
+            id="toggle-sidebar-btn"
+            class="icon-btn"
+            type="button"
+            title="切换分组侧栏"
+            aria-label="切换分组侧栏"
+          >
+            ☰
+          </button>
+          <span class="brand-title">Bot Soul Studio</span>
+          <span id="total-badge" class="pill-badge" hidden>0</span>
+        </div>
+        <div class="topbar-right">
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="搜索人格名称、简介..."
+            autocomplete="off"
+          />
+          <div id="sync-split" class="split-btn-group">
+            <button
+              id="sync-btn"
+              class="btn btn-secondary btn-sm split-btn-main"
+              type="button"
+              title="从当前选中的提示词仓库拉取最新内容"
+            >
+              更新
+            </button>
+            <button
+              id="source-menu-btn"
+              class="btn btn-secondary btn-sm split-btn-caret"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              title="切换提示词语言源 (EN / ZH)"
+            >
+              <span id="source-label">EN</span>
+              <span class="caret" aria-hidden="true">▾</span>
+            </button>
+            <div id="source-menu" class="dropdown-menu" role="menu" hidden>
+              <button
+                class="dropdown-item active"
+                type="button"
+                role="menuitemradio"
+                data-source="en"
+                aria-checked="true"
+              >
+                <span class="dropdown-check" aria-hidden="true">✓</span>
+                <span class="dropdown-item-text">
+                  <span class="dropdown-item-title">EN · English</span>
+                  <span class="dropdown-item-sub">msitarzewski/agency-agents</span>
+                </span>
+              </button>
+              <button
+                class="dropdown-item"
+                type="button"
+                role="menuitemradio"
+                data-source="zh"
+                aria-checked="false"
+              >
+                <span class="dropdown-check" aria-hidden="true">✓</span>
+                <span class="dropdown-item-text">
+                  <span class="dropdown-item-title">ZH · 中文增强版</span>
+                  <span class="dropdown-item-sub">jnMetaCode/agency-agents-zh</span>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="status-screen" class="status-screen">
+        <div class="status-card">
+          <div id="status-spinner" class="spinner" aria-hidden="true"></div>
+          <h2 id="status-title" class="status-title">正在准备人格库...</h2>
+          <p id="status-message" class="status-message">
+            正在检查 Orca 缓存中的 agency-agents 仓库...
+          </p>
+          <p id="status-cache-path" class="status-path" hidden></p>
+          <div id="status-actions" class="status-actions" hidden>
+            <button id="retry-btn" class="btn btn-primary" type="button">重试浅克隆</button>
+          </div>
+        </div>
+      </div>
+
+      <main id="workspace" class="workspace" hidden>
+        <aside id="sidebar" class="sidebar" aria-label="一级分组">
+          <div class="sidebar-header">一级分组</div>
+          <nav id="division-list" class="division-list"></nav>
+          <footer id="cache-footer" class="sidebar-footer"></footer>
+        </aside>
+
+        <section class="content-pane">
+          <div id="banner-slot" class="banner-slot" hidden></div>
+
+          <div id="list-view" class="list-view">
+            <div class="list-header">
+              <div class="list-header-title">
+                <span id="active-division-dot" class="division-dot"></span>
+                <h1 id="active-division-title">全部人格</h1>
+                <span id="active-division-count" class="muted-count"></span>
+              </div>
+            </div>
+            <div id="persona-list" class="persona-list"></div>
+          </div>
+
+          <div id="detail-view" class="detail-view" hidden>
+            <div class="detail-toolbar">
+              <button id="back-btn" class="btn btn-ghost btn-sm" type="button">← 返回列表</button>
+              <div class="detail-toolbar-actions">
+                <button id="raw-toggle-btn" class="btn btn-secondary btn-sm" type="button">
+                  查看源码
+                </button>
+                <button id="create-bot-btn" class="btn btn-primary btn-sm" type="button">
+                  创建 Bot
+                </button>
+              </div>
+            </div>
+            <div id="detail-body" class="detail-body"></div>
+          </div>
+        </section>
+      </main>
+
+      <div id="create-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2 id="modal-title" class="modal-title">创建 Orca Bot</h2>
+            <button id="modal-close-btn" class="icon-btn" type="button" aria-label="关闭">✕</button>
+          </div>
+          <form id="create-bot-form" class="modal-form">
+            <p class="modal-hint">
+              插件将向你选定的已有 Bot 聊天发送 Orca 官方「Create bot」确认卡片；点击卡片确认后，完整人格提示词会自动写入新 Bot 的 <code>SOUL.md</code>。
+            </p>
+
+            <div class="form-field">
+              <div class="field-label-row">
+                <label for="host-bot-select">接收确认卡片的已有 Bot</label>
+                <button id="refresh-host-bots-btn" class="btn btn-ghost btn-xs" type="button">
+                  刷新列表
+                </button>
+              </div>
+              <select id="host-bot-select" required></select>
+              <div id="host-bot-hint" class="field-hint" hidden></div>
+            </div>
+
+            <div class="form-field">
+              <label for="bot-name-input">新 Bot 名称</label>
+              <input
+                id="bot-name-input"
+                type="text"
+                maxlength="64"
+                required
+                placeholder="输入新 Bot 名称"
+              />
+            </div>
+
+            <div class="form-field">
+              <label for="bot-agent-select">运行 Agent</label>
+              <select id="bot-agent-select"></select>
+            </div>
+
+            <label class="checkbox-field">
+              <input id="bot-open-checkbox" type="checkbox" checked />
+              <span>确认创建并写入 SOUL.md 后立即打开新 Bot</span>
+            </label>
+
+            <details class="soul-details">
+              <summary>预览 / 自定义写入的 SOUL.md</summary>
+              <textarea id="bot-soul-textarea" rows="10" spellcheck="false"></textarea>
+            </details>
+
+            <div id="modal-error" class="inline-error" hidden></div>
+
+            <div class="modal-footer">
+              <button id="modal-cancel-btn" class="btn btn-secondary" type="button">取消</button>
+              <button id="modal-submit-btn" class="btn btn-primary" type="submit">发送创建卡片</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "bot-soul-studio",
+  "name": "Bot Soul Studio",
+  "version": "0.2.0",
+  "description": "在 Orca 内一站式浏览精选 AI 专家人格库，并一键基于人格系统提示词创建 Orca Bot。内置双语提示词源（EN 源：msitarzewski/agency-agents，ZH 源：jnMetaCode/agency-agents-zh），首次使用时自动浅克隆至 Orca 本地缓存目录，支持面板右上角 EN/ZH 下拉无缝切换与增量同步；左侧按一级职能分组浏览，右侧查看人格简介与完整 Markdown 提示词，点击「创建 Bot」后通过 Orca 官方确认卡片完成创建并自动将完整系统提示词写入新 Bot 的 SOUL.md。",
+  "author": {
+    "name": "phantom9999"
+  },
+  "repository": "https://github.com/phantom9999/orca-bot-soul-studio",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "Bot Soul Studio Orca 插件封面：支持 EN/ZH 双语专家人格库浏览与一键创建 Orca Bot"
+  },
+  "screenshots": [
+    {
+      "path": "images/step-1-browse-and-switch.png",
+      "alt": "步骤一：左侧一级分组筛选人格，右上角更新按钮下拉切换 EN 和 ZH 双源",
+      "caption": "Step 1 · 左侧按一级分组浏览人格简介，右上角下拉切换 EN / ZH 语言源并同步更新"
+    },
+    {
+      "path": "images/step-2-persona-detail.png",
+      "alt": "步骤二：点击人格卡片查看完整 Markdown 系统提示词与源码，点击创建 Bot",
+      "caption": "Step 2 · 查看完整 Markdown 提示词详情（支持源码切换），点击「创建 Bot」发起创建"
+    },
+    {
+      "path": "images/step-3-create-bot.png",
+      "alt": "步骤三：发送 Orca 官方创建确认卡片，点击 Create bot 后自动写入完整 SOUL.md",
+      "caption": "Step 3 · 发送 Orca 原生确认卡片，一键确认后插件自动将完整人格写入新 Bot 的 SOUL.md"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "workspace:write" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "soul-studio",
+        "title": "Bot Soul Studio",
+        "icon": "bot",
+        "entry": "src/panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "syncCatalog",
+        "title": "Bot Soul Studio: Sync Persona Catalog",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultAgent",
+        "title": "Default Bot Agent",
+        "description": "创建新 Orca Bot 时默认预选的运行 Agent 引擎。",
+        "type": "string",
+        "default": "claude",
+        "enum": [
+          "claude",
+          "codex",
+          "gemini",
+          "antigravity",
+          "opencode",
+          "cursor",
+          "copilot",
+          "grok",
+          "kimi",
+          "qwen-code",
+          "cline",
+          "pi"
+        ],
+        "enumLabels": [
+          "Claude Code",
+          "Codex",
+          "Gemini",
+          "Antigravity",
+          "OpenCode",
+          "Cursor",
+          "GitHub Copilot",
+          "Grok",
+          "Kimi",
+          "Qwen Code",
+          "Cline",
+          "Pi"
+        ]
+      }
+    ]
+  }
+}
