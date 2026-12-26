@@ -97,3 +97,26 @@ orca plugin dev watch .
 ```bash
 npm test
 ```
+
+---
+
+## 实现说明：为什么采用间接创建而非直接创建 Bot
+
+本插件最初尝试通过 Orca 本地 Runtime RPC 直接调用 `bots.create` 一键创建 Bot，但在实际运行中会触发 Orca 的权限拒绝：
+
+```text
+[invalid_argument] A bot can’t create a bot. Propose one with `orca bot create --offer`; your owner creates it from the card.
+```
+
+原因在于 **Orca 当前版本的接口与安全边界限制**：
+
+1. **Plugin Host API 尚未开放创建 Bot 接口**：Orca Plugin Host API（v1.10）未提供 `bots.create` 或相关的 Bot 写入能力。
+2. **本地 Runtime Socket 强制校验 `ownerOnly`**：插件 Worker 通过 `orca-runtime.json` 连接本地 Unix Socket / Named Pipe 时，Orca 服务端会统一将调用方身份标记为 `local-cli`；而 `bots.create` 强制要求由桌面端主窗口 UI（`desktop`）或配对设备本人直接发起，拒绝所有 `local-cli` / 插件直接调用。
+
+因此，本插件改为严格遵循 Orca 官方机制的 **间接创建方案**：
+- 调用官方允许的 `bots.createOffer`（等价于 `orca bot create --offer`）向指定已有 Bot 的聊天发送原生 **Create bot** 确认卡片；
+- 由用户在 Orca 界面中亲手点击确认完成创建；
+- 插件后台轮询 `bots.list` 捕获新创建的 Bot，校验 `bot.json` 归属后自动将完整人格系统提示词写入其 `SOUL.md`。
+
+若未来 Orca 在官方 Plugin Host API 中新增经用户授权的直接创建 Bot 能力，本插件可平滑切回一步直连创建。
+

@@ -1,6 +1,6 @@
 {
   "name": "orca-bot-soul-studio",
-  "version": "0.1.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Orca plugin for browsing agency-agents personas and creating Orca bots from their system prompts.",
