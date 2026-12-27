@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -98,4 +98,37 @@ test('orca-plugin.json conforms to Orca manifest v2 requirements, settings, and 
     totalImageBytes += size
   }
   assert.ok(totalImageBytes <= 8 * 1024 * 1024, 'Total images exceed 8 MB limit')
+})
+
+function collectSourceFiles(dir: string): string[] {
+  const results: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath))
+    } else if (entry.isFile()) {
+      results.push(fullPath)
+    }
+  }
+  return results
+}
+
+test('src/ does not reference private Orca runtime metadata, authToken, or node:net', () => {
+  const srcFiles = collectSourceFiles(join(ROOT_DIR, 'src'))
+  const forbiddenPatterns = [
+    { name: 'orca-runtime.json', regex: /orca-runtime\.json/u },
+    { name: 'authToken', regex: /\bauthToken\b/u },
+    { name: 'node:net', regex: /node:net/u }
+  ]
+
+  assert.ok(srcFiles.length > 0, 'Expected source files under src/')
+  for (const filePath of srcFiles) {
+    const content = readFileSync(filePath, 'utf8')
+    for (const pattern of forbiddenPatterns) {
+      assert.ok(
+        !pattern.regex.test(content),
+        `Forbidden reference "${pattern.name}" found in ${filePath}`
+      )
+    }
+  }
 })

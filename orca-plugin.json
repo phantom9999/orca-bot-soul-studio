@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "bot-soul-studio",
   "name": "Bot Soul Studio",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "在 Orca 内一站式浏览精选 AI 专家人格库，并一键基于人格系统提示词创建 Orca Bot。内置双语提示词源（EN 源：msitarzewski/agency-agents，ZH 源：jnMetaCode/agency-agents-zh），首次使用时自动浅克隆至 Orca 本地缓存目录，支持面板右上角 EN/ZH 下拉无缝切换与增量同步；左侧按一级职能分组浏览，右侧查看人格简介与完整 Markdown 提示词，点击「创建 Bot」后通过 Orca 官方确认卡片完成创建并自动将完整系统提示词写入新 Bot 的 SOUL.md。",
   "author": {
     "name": "phantom9999"

@@ -116,6 +116,7 @@ export interface HostBotInfo {
   folder: string
   folderWorkspaceId: string
   chatSessionId: string | null
+  hasChats?: boolean
   createdAt?: number
 }
 
@@ -143,6 +144,7 @@ export interface CreateBotOfferResponse {
   hostBotId: string
   hostBotName: string
   hostWorkspaceId: string
+  hostChatId?: string
   openedHostChat: boolean
 }
 
@@ -152,6 +154,7 @@ export interface BotOfferCompletedEvent {
   message: string
   botId?: string
   name?: string
+  botName?: string
   agent?: string
   folderWorkspaceId?: string
   soulPath?: string

@@ -71,8 +71,10 @@ orca plugin dev watch .
 
 1. **选择接收确认卡片的已有 Bot**：从下拉列表中选择一个已有且激活过聊天的 Orca Bot（若刚新建了 Bot 可点右侧「刷新列表」）。
 2. **设置新 Bot 名称与运行 Agent**：默认预填当前人格名称及插件设置中的默认 Agent（如 `Claude Code`、`Codex`、`Gemini`、`Antigravity` 等），也可展开底部面板微调即将写入的 `SOUL.md` 内容。
-3. **点击「发送创建卡片」**：插件通过 Orca 官方 `bots.createOffer` 接口向该聊天发送一张原生的 **Create bot** 确认卡片，并自动为你切到对应聊天窗口。
-4. **在聊天卡片上点击 `Create bot` 确认**：确认后 1~2 秒内，插件后台监听会检测到新 Bot 诞生、校验 `bot.json` 归属，并自动把完整的系统提示词原子写入 `~/.orca/bots/<folder>/SOUL.md`，同时弹出完成通知与「打开新 Bot」快捷入口。
+3. **点击「发送创建卡片」**：插件通过公开的 `orca` CLI（`orca bot create --offer --json`）向该聊天发送一张原生的 **Create bot** 确认卡片，并调用 `orca bot chats open` 自动为你切到对应聊天窗口。
+4. **在聊天卡片上点击 `Create bot` 确认**：确认后 1~2 秒内，插件后台轮询 `orca bot list --json` 检测到新 Bot 诞生、校验 `bot.json` 归属，并自动把完整的系统提示词原子写入 `~/.orca/bots/<folder>/SOUL.md`，同时弹出完成通知与「打开新 Bot」快捷入口。
+
+> **兜底选项**：弹窗内同时提供 **「复制 CLI 命令」**（复制可直接运行的 `orca bot create --offer ...` 命令）与 **「导出 SOUL.md」** 按钮，即使本机暂未创建任何已有 Bot 也能直接使用该人格模板。
 
 ![步骤三：发送确认卡片并自动写入完整 SOUL.md](images/step-3-create-bot.png)
 
@@ -100,23 +102,18 @@ npm test
 
 ---
 
-## 实现说明：为什么采用间接创建而非直接创建 Bot
+## 实现说明：为什么采用间接创建与公开 `orca` CLI
 
-本插件最初尝试通过 Orca 本地 Runtime RPC 直接调用 `bots.create` 一键创建 Bot，但在实际运行中会触发 Orca 的权限拒绝：
+Orca 当前版本的 Plugin Host API（v1.10）尚未开放创建 Bot 的接口，且不允许通过插件直接创建 Bot（需由用户在原生确认卡片中亲手确认）。同时，为了完全符合 Orca 社区插件目录审核政策，本插件**不读取任何私有运行时元数据或认证令牌，也不直连私有运行时 socket**：
 
-```text
-[invalid_argument] A bot can’t create a bot. Propose one with `orca bot create --offer`; your owner creates it from the card.
-```
-
-原因在于 **Orca 当前版本的接口与安全边界限制**：
-
-1. **Plugin Host API 尚未开放创建 Bot 接口**：Orca Plugin Host API（v1.10）未提供 `bots.create` 或相关的 Bot 写入能力。
-2. **本地 Runtime Socket 强制校验 `ownerOnly`**：插件 Worker 通过 `orca-runtime.json` 连接本地 Unix Socket / Named Pipe 时，Orca 服务端会统一将调用方身份标记为 `local-cli`；而 `bots.create` 强制要求由桌面端主窗口 UI（`desktop`）或配对设备本人直接发起，拒绝所有 `local-cli` / 插件直接调用。
-
-因此，本插件改为严格遵循 Orca 官方机制的 **间接创建方案**：
-- 调用官方允许的 `bots.createOffer`（等价于 `orca bot create --offer`）向指定已有 Bot 的聊天发送原生 **Create bot** 确认卡片；
-- 由用户在 Orca 界面中亲手点击确认完成创建；
-- 插件后台轮询 `bots.list` 捕获新创建的 Bot，校验 `bot.json` 归属后自动将完整人格系统提示词写入其 `SOUL.md`。
+- 全部 Bot 与 Agent 查询均通过公开的 `orca` CLI（经 `execFile` 无 shell 拼接调用）：
+  - `orca bot list --json`：读取本机已有 Bot 列表
+  - `orca agent installed --json`：读取已安装且启用的 Agent 列表
+  - `orca bot chats --bot <name> --json`：解析目标 Bot 的活跃聊天会话 ID
+  - `orca bot create --offer --json`：向指定已有 Bot 的聊天发送原生 **Create bot** 确认卡片
+  - `orca bot chats open <chat-id> --bot <name> --focus --json`：聚焦对应聊天窗口
+- 由用户在 Orca 界面中亲手点击确认完成创建后，插件后台轮询 `orca bot list --json` 捕获新创建的 Bot，通过本地 `~/.orca/bots/<folder>/bot.json` 校验归属后原子写入完整人格系统提示词 `SOUL.md`。
+- 若本机暂无可用已有 Bot，用户可直接在弹窗中点击 **「复制 CLI 命令」** 或 **「导出 SOUL.md」** 使用人格模板。
 
 若未来 Orca 在官方 Plugin Host API 中新增经用户授权的直接创建 Bot 能力，本插件可平滑切回一步直连创建。
 

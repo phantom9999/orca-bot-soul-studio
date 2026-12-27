@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto'
-import { readFile, rename, writeFile } from 'node:fs/promises'
-import { createConnection } from 'node:net'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import type {
   BotAgentChoice,
   HostBotInfo,
@@ -10,11 +11,14 @@ import type {
   PersonaDetail
 } from './protocol.ts'
 
-const PRIMARY_RUNTIME_METADATA_FILE = 'orca-runtime.json'
+const execFileAsync = promisify(execFile)
+
 const BOT_NAME_MAX_LENGTH = 64
 const BOT_PURPOSE_SAFE_MAX_LENGTH = 200
 const BOT_DOES_SAFE_MAX_LENGTH = 500
 const MACHINE_DATA_ROOT = /^\.orca-[a-f0-9]{8}$/u
+const BOT_CHAT_ID_PREFIX = 'chat:'
+const CLI_MAX_BUFFER_BYTES = 8 * 1024 * 1024
 
 export const DEFAULT_BOT_AGENTS: readonly BotAgentChoice[] = [
   { id: 'claude', label: 'Claude Code' },
@@ -31,50 +35,80 @@ export const DEFAULT_BOT_AGENTS: readonly BotAgentChoice[] = [
   { id: 'pi', label: 'Pi' }
 ]
 
-interface RuntimeTransportMetadata {
-  kind: 'unix' | 'named-pipe' | 'websocket'
-  endpoint: string
-}
+const KNOWN_BOT_AGENT_IDS = new Set([
+  'claude',
+  'codex',
+  'antigravity',
+  'grok',
+  'opencode',
+  'omp',
+  'pi',
+  'cursor',
+  'hermes',
+  'copilot',
+  'opencode2',
+  'kimi',
+  'kiro',
+  'aug',
+  'goose',
+  'kilo',
+  'mimo-code',
+  'gemini',
+  'droid',
+  'qwen-code',
+  'cline',
+  'devin',
+  'codebuddy',
+  'muse',
+  'dsh',
+  'qoder-cn'
+])
 
-interface RuntimeMetadata {
-  runtimeId: string
-  pid: number
-  transports?: RuntimeTransportMetadata[]
-  transport?: RuntimeTransportMetadata | null
-  authToken: string | null
-}
+export type OrcaCliRunner = (
+  args: string[],
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }
+) => Promise<{ stdout: string; stderr: string }>
 
-interface RuntimeRpcSuccess<T> {
-  id: string
-  ok: true
-  result: T
-}
-
-interface RuntimeRpcFailure {
-  id: string
-  ok: false
+interface CliErrorPayload {
+  ok?: false
   error?: {
     code?: string
     message?: string
   }
 }
 
-type RuntimeRpcFrame<T> =
-  | { _keepalive: true }
-  | RuntimeRpcSuccess<T>
-  | RuntimeRpcFailure
+interface RawBotRosterEntry {
+  id?: string
+  name?: string
+  agent?: string
+  paused?: boolean
+  chats?: {
+    count?: number
+    home?: boolean
+  }
+  server?: unknown
+}
 
-interface RawBotsListResult {
-  bots?: Array<{
+interface RawBotListResult {
+  bots?: RawBotRosterEntry[]
+}
+
+interface RawInstalledAgentsResult {
+  agents?: Array<{
     id?: string
     name?: string
-    agent?: string
-    folder?: string
-    folderWorkspaceId?: string
-    chatSessionId?: string | null
-    createdAt?: number
+    default?: boolean
   }>
-  botsEnabled?: boolean
+}
+
+interface RawBotChatsResult {
+  bot?: string
+  chats?: Array<{
+    id?: string
+    home?: boolean
+    homeOf?: string
+    closed?: boolean
+  }>
 }
 
 function normalizePathForCompare(target: string): string {
@@ -138,151 +172,290 @@ export function resolveBotHomeDir(
   return join(resolveProfileStateRoot(userDataPath, options), 'bots', folder)
 }
 
-function findLocalTransport(metadata: RuntimeMetadata): RuntimeTransportMetadata | null {
-  if (Array.isArray(metadata.transports)) {
-    const match = metadata.transports.find(
-      (entry) => entry.kind === 'unix' || entry.kind === 'named-pipe'
-    )
-    if (match) {
-      return match
-    }
+const WORKER_INTERNAL_ENV_KEYS = [
+  'ELECTRON_RUN_AS_NODE',
+  'BUN_BE_BUN',
+  'BUN_OPTIONS',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE',
+  'ORCA_PLUGIN_HOST_STRUCTURED_IPC'
+] as const
+
+function bundledCliBinaryName(platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    return 'orca.exe'
   }
-  if (
-    metadata.transport &&
-    (metadata.transport.kind === 'unix' || metadata.transport.kind === 'named-pipe')
-  ) {
-    return metadata.transport
+  if (platform === 'linux') {
+    return 'orca-ide'
+  }
+  return 'orca'
+}
+
+function deriveResourcesPathFromExecPath(
+  execPath: string,
+  platform: NodeJS.Platform
+): string | null {
+  if (!execPath) {
+    return null
+  }
+  const normalized = execPath.replace(/\\/g, '/')
+  if (platform === 'darwin') {
+    const markers = ['/Contents/Resources/', '/Contents/MacOS/', '/Contents/Helpers/']
+    for (const marker of markers) {
+      const idx = normalized.indexOf(marker)
+      if (idx !== -1) {
+        return `${execPath.slice(0, idx)}/Contents/Resources`
+      }
+    }
+    return null
+  }
+
+  const haystack = platform === 'win32' ? normalized.toLowerCase() : normalized
+  const marker = '/resources/'
+  const idx = haystack.indexOf(marker)
+  if (idx !== -1) {
+    return `${execPath.slice(0, idx)}/resources`
   }
   return null
 }
 
-async function readRuntimeMetadata(userDataPath: string): Promise<RuntimeMetadata> {
-  const metadataPath = join(userDataPath, PRIMARY_RUNTIME_METADATA_FILE)
-  let raw: string
-  try {
-    raw = await readFile(metadataPath, 'utf8')
-  } catch {
-    throw new Error(
-      `无法读取 Orca 运行时元数据 (${metadataPath})，请确认 Orca 桌面端正在运行。`
-    )
+export function resolveOrcaCliCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    platform?: NodeJS.Platform
+    execPath?: string
+    exists?: (targetPath: string) => boolean
+  } = {}
+): string {
+  const override = env.ORCA_CLI_COMMAND?.trim()
+  if (override) {
+    return override
   }
 
-  let parsed: RuntimeMetadata | null = null
-  try {
-    parsed = JSON.parse(raw) as RuntimeMetadata
-  } catch {
-    throw new Error(`Orca 运行时元数据格式损坏: ${metadataPath}`)
+  const platform = options.platform ?? process.platform
+  const exists = options.exists ?? existsSync
+  const binaryName = bundledCliBinaryName(platform)
+
+  const binDir = env.ORCA_CLI_BIN_DIR?.trim()
+  if (binDir) {
+    const candidates =
+      platform === 'win32'
+        ? [join(binDir, 'orca.exe')]
+        : platform === 'linux'
+          ? [join(binDir, 'orca'), join(binDir, 'orca-ide')]
+          : [join(binDir, 'orca')]
+    for (const candidate of candidates) {
+      if (exists(candidate)) {
+        return candidate
+      }
+    }
   }
 
-  if (!parsed || !parsed.authToken || !findLocalTransport(parsed)) {
-    throw new Error('Orca 运行时元数据不完整（缺少本地通信端点或认证令牌）。')
+  const resourcesPath = env.ORCA_APP_RESOURCES_PATH?.trim()
+  if (resourcesPath) {
+    const candidate = join(resourcesPath, 'bin', binaryName)
+    if (exists(candidate)) {
+      return candidate
+    }
   }
-  return parsed
+
+  const derivedResources = deriveResourcesPathFromExecPath(
+    options.execPath ?? process.execPath,
+    platform
+  )
+  if (derivedResources) {
+    const candidate = join(derivedResources, 'bin', binaryName)
+    if (exists(candidate)) {
+      return candidate
+    }
+  }
+
+  const userDataPath = env.ORCA_USER_DATA_PATH?.trim()
+  if (userDataPath) {
+    const devBinary = platform === 'win32' ? 'orca-dev.cmd' : 'orca-dev'
+    const candidate = join(userDataPath, 'cli', 'bin', devBinary)
+    if (exists(candidate)) {
+      return candidate
+    }
+  }
+
+  if (platform === 'darwin') {
+    const appBundleCandidate = '/Applications/Orca.app/Contents/Resources/bin/orca'
+    if (exists(appBundleCandidate)) {
+      return appBundleCandidate
+    }
+  }
+
+  return platform === 'linux' ? 'orca-ide' : 'orca'
 }
 
-/** Call a method on the running local Orca runtime over its Unix socket / named pipe. */
-export async function callOrcaRuntimeRpc<TResult>(
-  userDataPath: string,
-  method: string,
-  params?: unknown,
-  timeoutMs = 30_000
-): Promise<TResult> {
-  const metadata = await readRuntimeMetadata(userDataPath)
-  const transport = findLocalTransport(metadata)
-  if (!transport) {
-    throw new Error('未找到可用的本地 Orca Runtime 通道。')
+function tryParseJsonObject(raw: string): unknown | null {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  try {
+    return JSON.parse(trimmed) as unknown
+  } catch {
+    // Fall through to object slice fallbacks if stray output lines wrap JSON.
   }
 
-  return await new Promise<TResult>((resolvePromise, rejectPromise) => {
-    const requestId = randomUUID()
-    const socket = createConnection(transport.endpoint)
-    let settled = false
-    let buffer = ''
+  const firstBrace = trimmed.indexOf('{')
+  if (firstBrace !== -1) {
+    try {
+      return JSON.parse(trimmed.slice(firstBrace)) as unknown
+    } catch {
+      // Try last brace next.
+    }
+  }
 
-    const timer = setTimeout(() => {
-      finishError(new Error(`调用 Orca Runtime (${method}) 超时。`))
-    }, timeoutMs)
+  const lastBrace = trimmed.lastIndexOf('{')
+  if (lastBrace !== -1 && lastBrace !== firstBrace) {
+    try {
+      return JSON.parse(trimmed.slice(lastBrace)) as unknown
+    } catch {
+      return null
+    }
+  }
+  return null
+}
 
-    const cleanup = () => {
-      clearTimeout(timer)
-      socket.removeAllListeners()
-      socket.end()
+function formatStructuredCliError(parsed: unknown, fallbackMessage: string): string {
+  if (parsed && typeof parsed === 'object') {
+    const payload = parsed as CliErrorPayload
+    if (payload.ok === false) {
+      const code = payload.error?.code ? `[${payload.error.code}] ` : ''
+      const message = payload.error?.message || fallbackMessage
+      return `${code}${message}`
+    }
+  }
+  return fallbackMessage
+}
+
+export const defaultOrcaCliRunner: OrcaCliRunner = async (args, options) => {
+  const mergedEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(options?.env ?? {})
+  }
+  const command = resolveOrcaCliCommand(mergedEnv)
+  for (const key of WORKER_INTERNAL_ENV_KEYS) {
+    delete mergedEnv[key]
+  }
+
+  try {
+    const result = await execFileAsync(command, args, {
+      env: mergedEnv,
+      timeout: options?.timeoutMs ?? 30_000,
+      maxBuffer: CLI_MAX_BUFFER_BYTES
+    })
+    return {
+      stdout: String(result.stdout ?? ''),
+      stderr: String(result.stderr ?? '')
+    }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      stdout?: string | Buffer
+      stderr?: string | Buffer
+      killed?: boolean
+      signal?: string | null
     }
 
-    const finishOk = (value: TResult) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolvePromise(value)
+    if (err.code === 'ENOENT') {
+      throw new Error(`未找到公开的 orca CLI（${command}），请确认 Orca 桌面端已正确安装并运行。`)
     }
 
-    const finishError = (err: Error) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      rejectPromise(err)
+    const stdoutText = err.stdout !== undefined ? String(err.stdout) : ''
+    const stderrText = err.stderr !== undefined ? String(err.stderr) : ''
+    const parsed = tryParseJsonObject(stdoutText) ?? tryParseJsonObject(stderrText)
+    if (parsed && typeof parsed === 'object' && (parsed as CliErrorPayload).ok === false) {
+      throw new Error(formatStructuredCliError(parsed, `orca ${args.join(' ')} 执行失败。`))
     }
 
-    socket.setEncoding('utf8')
+    const detail = stderrText.trim() || stdoutText.trim() || err.message || '未知错误'
+    if (err.killed && err.signal === 'SIGTERM') {
+      throw new Error(`调用 orca ${args.slice(0, 2).join(' ')} 超时。`)
+    }
+    throw new Error(`调用 orca CLI 失败: ${detail}`)
+  }
+}
 
-    socket.once('error', (err) => {
-      finishError(new Error(`连接 Orca Runtime 失败: ${err.message}`))
-    })
-
-    socket.once('close', () => {
-      finishError(new Error('Orca Runtime 在返回结果前关闭了连接。'))
-    })
-
-    socket.on('data', (chunk: string) => {
-      buffer += chunk
-      let newlineIdx = buffer.indexOf('\n')
-      while (newlineIdx !== -1 && !settled) {
-        const line = buffer.slice(0, newlineIdx).trim()
-        buffer = buffer.slice(newlineIdx + 1)
-        newlineIdx = buffer.indexOf('\n')
-        if (!line) continue
-
-        let frame: RuntimeRpcFrame<TResult>
-        try {
-          frame = JSON.parse(line) as RuntimeRpcFrame<TResult>
-        } catch {
-          finishError(new Error('Orca Runtime 返回了无法解析的响应帧。'))
-          return
-        }
-
-        if ('_keepalive' in frame && frame._keepalive) {
-          timer.refresh()
-          continue
-        }
-
-        if ('id' in frame && frame.id !== requestId) {
-          continue
-        }
-
-        if ('ok' in frame && frame.ok === false) {
-          const code = frame.error?.code ? `[${frame.error.code}] ` : ''
-          const message = frame.error?.message || `Orca Runtime 拒绝了 ${method}`
-          finishError(new Error(`${code}${message}`))
-          return
-        }
-
-        if ('ok' in frame && frame.ok === true) {
-          finishOk(frame.result)
-          return
-        }
-      }
-    })
-
-    socket.once('connect', () => {
-      const payload = JSON.stringify({
-        id: requestId,
-        authToken: metadata.authToken,
-        method,
-        ...(params !== undefined ? { params } : {})
-      })
-      socket.write(`${payload}\n`)
-    })
+/** Run a public `orca` CLI command and unwrap its JSON response envelope. */
+export async function runOrcaCliJson<TResult>(
+  args: string[],
+  options: {
+    userDataPath?: string
+    env?: NodeJS.ProcessEnv
+    timeoutMs?: number
+    runner?: OrcaCliRunner
+  } = {}
+): Promise<TResult> {
+  const runner = options.runner ?? defaultOrcaCliRunner
+  const env: NodeJS.ProcessEnv = {
+    ...(options.userDataPath ? { ORCA_USER_DATA_PATH: options.userDataPath } : {}),
+    ...(options.env ?? {})
+  }
+  const { stdout, stderr } = await runner(args, {
+    env,
+    timeoutMs: options.timeoutMs ?? 30_000
   })
+
+  const parsed = tryParseJsonObject(stdout)
+  if (parsed === null) {
+    const stderrParsed = tryParseJsonObject(stderr)
+    if (stderrParsed !== null) {
+      throw new Error(
+        formatStructuredCliError(stderrParsed, `orca ${args.slice(0, 2).join(' ')} 返回了异常输出。`)
+      )
+    }
+    throw new Error(`orca ${args.slice(0, 2).join(' ')} 返回了无法解析的 JSON 输出。`)
+  }
+
+  if (typeof parsed === 'object') {
+    const envelope = parsed as {
+      ok?: boolean
+      result?: TResult
+      error?: { code?: string; message?: string }
+    }
+    if (envelope.ok === false) {
+      throw new Error(
+        formatStructuredCliError(envelope, `orca CLI 拒绝了 ${args.slice(0, 2).join(' ')}。`)
+      )
+    }
+    if (envelope.ok === true && 'result' in envelope) {
+      return envelope.result as TResult
+    }
+  }
+
+  return parsed as TResult
+}
+
+async function scanLocalBotFolders(userDataPath: string): Promise<Map<string, string>> {
+  const botsRoot = join(resolveProfileStateRoot(userDataPath), 'bots')
+  const folderById = new Map<string, string>()
+
+  let entries
+  try {
+    entries = await readdir(botsRoot, { withFileTypes: true })
+  } catch {
+    return folderById
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue
+    }
+    const botJsonPath = join(botsRoot, entry.name, 'bot.json')
+    try {
+      const parsed = JSON.parse(await readFile(botJsonPath, 'utf8')) as { id?: unknown }
+      if (typeof parsed?.id === 'string' && parsed.id.trim()) {
+        folderById.set(parsed.id.trim(), entry.name)
+      }
+    } catch {
+      // Ignore folders without a readable bot.json
+    }
+  }
+
+  return folderById
 }
 
 export function sanitizeBotName(rawName: string): string {
@@ -314,6 +487,38 @@ function buildOfferDoes(persona: PersonaDetail): string | undefined {
   return `${candidate.slice(0, BOT_DOES_SAFE_MAX_LENGTH - 1).trimEnd()}…`
 }
 
+function quotePosixArg(value: string): string {
+  if (/^[A-Za-z0-9._/:=-]+$/u.test(value)) {
+    return value
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+export function buildCreateOfferCliCommand(options: {
+  name: string
+  purpose: string
+  agent?: string
+  does?: string
+}): string {
+  const parts = [
+    'orca',
+    'bot',
+    'create',
+    '--offer',
+    '--name',
+    quotePosixArg(options.name),
+    '--purpose',
+    quotePosixArg(options.purpose)
+  ]
+  if (options.agent?.trim()) {
+    parts.push('--agent', quotePosixArg(options.agent.trim()))
+  }
+  if (options.does?.trim()) {
+    parts.push('--does', quotePosixArg(options.does.trim()))
+  }
+  return parts.join(' ')
+}
+
 /**
  * Assemble the bot's SOUL.md so that:
  * 1. The first paragraph after the H1 heading is the concise specialty (parsed by Orca's `bot list`).
@@ -341,103 +546,162 @@ export function buildSoulMarkdown(
   return `${headerLines.join('\n')}${body}\n`
 }
 
-/** List existing Orca bots on this host via `bots.list`. */
-export async function listOrcaBots(userDataPath: string): Promise<HostBotsResponse> {
-  const raw = await callOrcaRuntimeRpc<RawBotsListResult>(userDataPath, 'bots.list', undefined, 10_000)
+/** List local Orca bots on this host via the public `orca bot list --json` CLI. */
+export async function listOrcaBots(
+  userDataPath: string,
+  options: { runner?: OrcaCliRunner } = {}
+): Promise<HostBotsResponse> {
+  let raw: RawBotListResult
+  try {
+    raw = await runOrcaCliJson<RawBotListResult>(['bot', 'list', '--json'], {
+      userDataPath,
+      timeoutMs: 10_000,
+      runner: options.runner
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (/bots.*disabled|enable bots/i.test(message)) {
+      return { bots: [], botsEnabled: false }
+    }
+    throw error
+  }
+
+  const folderMap = await scanLocalBotFolders(userDataPath)
   const bots: HostBotInfo[] = []
   for (const entry of raw?.bots ?? []) {
-    if (!entry?.id || !entry?.name || !entry?.folder) {
+    if (!entry?.id || !entry?.name) {
+      continue
+    }
+    // Exclude remote paired-server bots because local SOUL.md writes only apply on this host.
+    if (entry.server != null) {
       continue
     }
     bots.push({
       id: entry.id,
       name: entry.name,
       agent: entry.agent || 'claude',
-      folder: entry.folder,
-      folderWorkspaceId: entry.folderWorkspaceId || '',
-      chatSessionId: typeof entry.chatSessionId === 'string' && entry.chatSessionId ? entry.chatSessionId : null,
-      ...(typeof entry.createdAt === 'number' ? { createdAt: entry.createdAt } : {})
+      folder: folderMap.get(entry.id) ?? '',
+      folderWorkspaceId: '',
+      chatSessionId: null,
+      hasChats: (entry.chats?.count ?? 0) > 0
     })
   }
   return {
     bots,
-    botsEnabled: raw?.botsEnabled !== false
+    botsEnabled: true
   }
 }
 
-/** Query Orca for available bot agents, falling back cleanly to curated defaults. */
+/** Query installed agents via `orca agent installed --json`, falling back cleanly to curated defaults. */
 export async function fetchAvailableBotAgents(
-  userDataPath: string
+  userDataPath: string,
+  options: { runner?: OrcaCliRunner } = {}
 ): Promise<BotAgentChoice[]> {
   try {
-    const raw = await callOrcaRuntimeRpc<Record<string, unknown>>(
+    const raw = await runOrcaCliJson<RawInstalledAgentsResult>(['agent', 'installed', '--json'], {
       userDataPath,
-      'bots.agentChoices',
-      {},
-      5_000
-    )
-    const rawList = Array.isArray(raw?.agents)
-      ? raw.agents
-      : Array.isArray(raw?.choices)
-        ? raw.choices
-        : null
-
-    if (rawList && rawList.length > 0) {
+      timeoutMs: 5_000,
+      runner: options.runner
+    })
+    const rawList = Array.isArray(raw?.agents) ? raw.agents : []
+    if (rawList.length > 0) {
       const labelMap = new Map(DEFAULT_BOT_AGENTS.map((a) => [a.id, a.label]))
       const parsed: BotAgentChoice[] = []
       for (const item of rawList) {
-        if (typeof item === 'string') {
-          parsed.push({ id: item, label: labelMap.get(item) ?? item, available: true })
-        } else if (item && typeof item === 'object') {
-          const obj = item as Record<string, unknown>
-          const id = typeof obj.agent === 'string' ? obj.agent : typeof obj.id === 'string' ? obj.id : null
-          if (!id) continue
-          const label =
-            typeof obj.label === 'string'
-              ? obj.label
-              : typeof obj.name === 'string'
-                ? obj.name
-                : labelMap.get(id) ?? id
-          const available =
-            typeof obj.available === 'boolean'
-              ? obj.available
-              : typeof obj.installed === 'boolean'
-                ? obj.installed
-                : true
-          parsed.push({ id, label, available })
+        const id = typeof item?.id === 'string' ? item.id.trim() : ''
+        if (!id || !KNOWN_BOT_AGENT_IDS.has(id)) {
+          continue
         }
+        const label =
+          typeof item.name === 'string' && item.name.trim()
+            ? item.name.trim()
+            : labelMap.get(id) ?? id
+        parsed.push({ id, label, available: true })
       }
       if (parsed.length > 0) {
         return parsed
       }
     }
   } catch {
-    // Fallback to built-in list when runtime is unavailable or method shape differs.
+    // Fallback to built-in list when CLI is unavailable or returns an unexpected shape.
   }
   return [...DEFAULT_BOT_AGENTS]
 }
 
-async function resolveBotActiveSessionId(
+function stripChatIdPrefix(chatId: string): string {
+  const trimmed = chatId.trim()
+  return trimmed.startsWith(BOT_CHAT_ID_PREFIX)
+    ? trimmed.slice(BOT_CHAT_ID_PREFIX.length)
+    : trimmed
+}
+
+/** Resolve an open chat session ID for a bot via `orca bot chats --bot <name> --json`. */
+export async function resolveBotActiveSessionId(
   userDataPath: string,
-  bot: HostBotInfo
+  bot: Pick<HostBotInfo, 'id' | 'name' | 'chatSessionId'>,
+  options: { runner?: OrcaCliRunner } = {}
 ): Promise<string | null> {
   if (bot.chatSessionId) {
-    return bot.chatSessionId
+    return stripChatIdPrefix(bot.chatSessionId)
   }
   try {
-    const res = await callOrcaRuntimeRpc<{
-      home?: { sessionId?: string | null }
-      chats?: Array<{ sessionId?: string | null; id?: string | null }>
-    }>(userDataPath, 'bots.chats', { botId: bot.id, excludeWorkers: true }, 5_000)
-    if (typeof res?.home?.sessionId === 'string' && res.home.sessionId) {
-      return res.home.sessionId
-    }
-    const firstChat = res?.chats?.find(
-      (c) => (typeof c.sessionId === 'string' && c.sessionId) || (typeof c.id === 'string' && c.id)
+    const selector = bot.name || bot.id
+    const res = await runOrcaCliJson<RawBotChatsResult>(
+      ['bot', 'chats', '--bot', selector, '--json'],
+      {
+        userDataPath,
+        timeoutMs: 5_000,
+        runner: options.runner
+      }
     )
-    return firstChat?.sessionId || firstChat?.id || null
+    const openChats = (res?.chats ?? []).filter(
+      (chat): chat is { id: string; home?: boolean; homeOf?: string; closed?: boolean } =>
+        !chat?.closed && typeof chat?.id === 'string' && chat.id.trim().length > 0
+    )
+    if (openChats.length === 0) {
+      return null
+    }
+    const ownerHome = openChats.find(
+      (chat) => chat.home === true && (!chat.homeOf || chat.homeOf === 'owner')
+    )
+    return stripChatIdPrefix((ownerHome ?? openChats[0]).id)
   } catch {
     return null
+  }
+}
+
+/** Open and focus a bot's chat via the public `orca bot chats open` CLI. */
+export async function openOrcaBotChat(options: {
+  userDataPath: string
+  botName: string
+  chatId?: string | null
+  runner?: OrcaCliRunner
+}): Promise<boolean> {
+  const targetChatId =
+    options.chatId && options.chatId.trim()
+      ? stripChatIdPrefix(options.chatId)
+      : await resolveBotActiveSessionId(
+          options.userDataPath,
+          { id: options.botName, name: options.botName, chatSessionId: null },
+          { runner: options.runner }
+        )
+
+  if (!targetChatId) {
+    return false
+  }
+
+  try {
+    await runOrcaCliJson(
+      ['bot', 'chats', 'open', targetChatId, '--bot', options.botName, '--focus', '--json'],
+      {
+        userDataPath: options.userDataPath,
+        timeoutMs: 5_000,
+        runner: options.runner
+      }
+    )
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -448,11 +712,12 @@ export interface ProposeOfferResult {
   agent: string
   purpose: string
   hostBot: HostBotInfo
+  hostChatId: string
   existingBotIds: string[]
 }
 
 /**
- * Propose creating a new Orca Bot via the official `bots.createOffer` RPC.
+ * Propose creating a new Orca Bot via the public `orca bot create --offer` CLI command.
  * Orca posts a native "Create bot" confirmation card into `hostBot`'s chat for the owner to approve.
  */
 export async function proposeOrcaBotOffer(options: {
@@ -461,17 +726,27 @@ export async function proposeOrcaBotOffer(options: {
   hostBotId: string
   botName?: string
   agent?: string
+  runner?: OrcaCliRunner
 }): Promise<ProposeOfferResult> {
-  const { bots, botsEnabled } = await listOrcaBots(options.userDataPath)
+  const { bots, botsEnabled } = await listOrcaBots(options.userDataPath, {
+    runner: options.runner
+  })
   if (!botsEnabled) {
     throw new Error('Orca 的 Bots 功能当前未开启，请先在 Orca 设置中启用 Bots。')
   }
   if (bots.length === 0) {
-    throw new Error('当前 Orca 中还没有任何 Bot。请先在 Orca 左侧栏创建一个 Bot 并打开其聊天后再发送创建卡片。')
+    throw new Error(
+      '当前 Orca 中还没有任何 Bot。请先在 Orca 左侧栏创建一个 Bot 并打开其聊天后再发送创建卡片。'
+    )
   }
 
-  const hostBot = bots.find((b) => b.id === options.hostBotId) ?? bots.find((b) => b.chatSessionId) ?? bots[0]
-  const callerSessionId = await resolveBotActiveSessionId(options.userDataPath, hostBot)
+  const hostBot =
+    bots.find((b) => b.id === options.hostBotId) ??
+    bots.find((b) => b.chatSessionId || b.hasChats) ??
+    bots[0]
+  const callerSessionId = await resolveBotActiveSessionId(options.userDataPath, hostBot, {
+    runner: options.runner
+  })
   if (!callerSessionId) {
     throw new Error(
       `Bot「${hostBot.name}」尚未初始化聊天会话。请先在 Orca 中点击打开「${hostBot.name}」的聊天窗口后再重试。`
@@ -483,32 +758,33 @@ export async function proposeOrcaBotOffer(options: {
   const purpose = buildSeedPurpose(options.persona)
   const does = buildOfferDoes(options.persona)
 
-  const params: Record<string, unknown> = {
-    callerSessionId,
-    name,
-    purpose,
-    agent,
-    ...(does ? { does } : {})
-  }
+  const baseArgs = ['bot', 'create', '--offer', '--name', name, '--purpose', purpose]
+  const withDoesArgs = does ? ['--does', does] : []
+  const fullArgs = [...baseArgs, '--agent', agent, ...withDoesArgs, '--json']
+  const fallbackArgs = [...baseArgs, ...withDoesArgs, '--json']
 
   let response: { offered: boolean; message: string }
   try {
-    response = await callOrcaRuntimeRpc<{ offered: boolean; message: string }>(
-      options.userDataPath,
-      'bots.createOffer',
-      params
-    )
+    response = await runOrcaCliJson<{ offered: boolean; message: string }>(fullArgs, {
+      userDataPath: options.userDataPath,
+      env: { ORCA_AGENT_SESSION_ID: callerSessionId },
+      timeoutMs: 30_000,
+      runner: options.runner
+    })
   } catch (error) {
     const rawMsg = error instanceof Error ? error.message : String(error)
-    // Older Orca hosts may reject `agent` on bots.createOffer; retry cleanly without `agent` if so.
-    if (params.agent && /agent/i.test(rawMsg) && /invalid|unknown|unrecognized/i.test(rawMsg)) {
-      const { agent: _omitted, ...fallbackParams } = params
-      response = await callOrcaRuntimeRpc<{ offered: boolean; message: string }>(
-        options.userDataPath,
-        'bots.createOffer',
-        fallbackParams
-      )
-    } else if (/Run this from your chat in Orca/i.test(rawMsg)) {
+    // Older Orca hosts may reject `--agent` on `bot create --offer`; retry cleanly without it if so.
+    if (
+      /agent/i.test(rawMsg) &&
+      /invalid|unknown|unrecognized|can[’']t put an agent|incompatible_runtime/i.test(rawMsg)
+    ) {
+      response = await runOrcaCliJson<{ offered: boolean; message: string }>(fallbackArgs, {
+        userDataPath: options.userDataPath,
+        env: { ORCA_AGENT_SESSION_ID: callerSessionId },
+        timeoutMs: 30_000,
+        runner: options.runner
+      })
+    } else if (/Run this from (?:your|a bot['’]s) chat/i.test(rawMsg)) {
       throw new Error(
         `Bot「${hostBot.name}」的聊天会话当前未处于活跃状态，请先在 Orca 窗口中打开「${hostBot.name}」的聊天后再试。`
       )
@@ -524,6 +800,7 @@ export async function proposeOrcaBotOffer(options: {
     agent,
     purpose,
     hostBot,
+    hostChatId: callerSessionId,
     existingBotIds: bots.map((b) => b.id)
   }
 }
@@ -535,7 +812,7 @@ async function writeFileAtomically(filePath: string, content: string): Promise<v
 }
 
 /**
- * Find the newly created bot resulting from an approved `bots.createOffer` card.
+ * Find the newly created bot resulting from an approved `orca bot create --offer` card.
  * Matches new bots not in `existingBotIds` by exact name (case-insensitive) or by seeded `purpose` in SOUL.md.
  */
 export async function findNewlyCreatedOfferedBot(options: {
@@ -560,6 +837,9 @@ export async function findNewlyCreatedOfferedBot(options: {
   const purposeNeedle = options.purpose.slice(0, 80).trim()
   if (purposeNeedle) {
     for (const candidate of newBots) {
+      if (!candidate.folder) {
+        continue
+      }
       const soulPath = join(resolveBotHomeDir(options.userDataPath, candidate.folder), 'SOUL.md')
       const content = await readFile(soulPath, 'utf8').catch(() => null)
       if (content && content.includes(purposeNeedle)) {
@@ -579,7 +859,18 @@ export async function writePersonaSoulToBot(options: {
   divisionLabel?: string
   soulOverride?: string
 }): Promise<{ homeDir: string; soulPath: string }> {
-  const homeDir = resolveBotHomeDir(options.userDataPath, options.bot.folder)
+  let folder = options.bot.folder
+  if (!folder) {
+    const rescanned = await scanLocalBotFolders(options.userDataPath)
+    folder = rescanned.get(options.bot.id) ?? ''
+  }
+  if (!folder) {
+    throw new Error(
+      `Bot「${options.bot.name}」已创建，但未能在本机目录定位其主目录（id: ${options.bot.id}）。`
+    )
+  }
+
+  const homeDir = resolveBotHomeDir(options.userDataPath, folder)
   const botJsonPath = join(homeDir, 'bot.json')
 
   let botMeta: { id?: string } | null = null

@@ -70,6 +70,9 @@ const el = {
   botAgentSelect: document.getElementById('bot-agent-select'),
   botOpenCheckbox: document.getElementById('bot-open-checkbox'),
   botSoulTextarea: document.getElementById('bot-soul-textarea'),
+  copyCliBtn: document.getElementById('copy-cli-btn'),
+  exportSoulBtn: document.getElementById('export-soul-btn'),
+  modalFeedback: document.getElementById('modal-feedback'),
   modalError: document.getElementById('modal-error')
 }
 
@@ -125,6 +128,8 @@ function showBanner({
   kind = 'success',
   message,
   openWorkspaceId = null,
+  openBotName = null,
+  openChatId = null,
   openLabel = '打开 Bot',
   cancelWatchId = null
 }) {
@@ -139,7 +144,7 @@ function showBanner({
   const actions = document.createElement('div')
   actions.className = 'banner-actions'
 
-  if (openWorkspaceId) {
+  if (openWorkspaceId || openBotName) {
     const openBtn = document.createElement('button')
     openBtn.type = 'button'
     openBtn.className = 'btn btn-primary btn-sm'
@@ -147,7 +152,11 @@ function showBanner({
     openBtn.addEventListener('click', async () => {
       openBtn.disabled = true
       try {
-        await workerRequest('bot.open', { workspaceId: openWorkspaceId })
+        await workerRequest('bot.open', {
+          ...(openWorkspaceId ? { workspaceId: openWorkspaceId } : {}),
+          ...(openBotName ? { botName: openBotName } : {}),
+          ...(openChatId ? { chatId: openChatId } : {})
+        })
       } catch (error) {
         showBanner({
           kind: 'error',
@@ -405,6 +414,109 @@ async function openPersonaDetail(personaId) {
   }
 }
 
+function showModalFeedback(message) {
+  el.modalFeedback.textContent = message
+  el.modalFeedback.hidden = !message
+}
+
+function quotePosixArg(value) {
+  if (/^[A-Za-z0-9._/:=-]+$/u.test(value)) {
+    return value
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function buildCreateOfferCliCommandFromForm() {
+  const persona = state.selectedPersonaDetail
+  if (!persona) {
+    return ''
+  }
+  const name = (el.botNameInput.value.trim() || persona.name).slice(0, 64)
+  const rawPurpose = (persona.description || persona.vibe || persona.name)
+    .replace(/\s+/g, ' ')
+    .trim()
+  const purpose =
+    rawPurpose.length <= 200 ? rawPurpose : `${rawPurpose.slice(0, 199).trimEnd()}…`
+  const agent = (el.botAgentSelect.value || state.defaultAgent || '').trim()
+  const rawDoes = (persona.vibe || '').replace(/\s+/g, ' ').trim()
+  const does =
+    rawDoes.length === 0
+      ? ''
+      : rawDoes.length <= 500
+        ? rawDoes
+        : `${rawDoes.slice(0, 499).trimEnd()}…`
+
+  const parts = [
+    'orca',
+    'bot',
+    'create',
+    '--offer',
+    '--name',
+    quotePosixArg(name),
+    '--purpose',
+    quotePosixArg(purpose)
+  ]
+  if (agent) {
+    parts.push('--agent', quotePosixArg(agent))
+  }
+  if (does) {
+    parts.push('--does', quotePosixArg(does))
+  }
+  return parts.join(' ')
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback below
+    }
+  }
+  const temp = document.createElement('textarea')
+  temp.value = text
+  temp.setAttribute('readonly', '')
+  temp.style.position = 'fixed'
+  temp.style.opacity = '0'
+  document.body.appendChild(temp)
+  temp.select()
+  let copied = false
+  try {
+    copied = document.execCommand('copy')
+  } finally {
+    temp.remove()
+  }
+  return copied
+}
+
+async function exportSoulMarkdownFile(content) {
+  if (window.orca?.files?.saveAs) {
+    return await window.orca.files.saveAs({
+      suggestedName: 'SOUL.md',
+      mimeType: 'text/markdown',
+      data: content
+    })
+  }
+  if (window.orca?.host?.call) {
+    return await window.orca.host.call('files.saveAs', {
+      suggestedName: 'SOUL.md',
+      mimeType: 'text/markdown',
+      data: content
+    })
+  }
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'SOUL.md'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+  return { status: 'saved' }
+}
+
 function buildDefaultSoulPreview(botName, persona) {
   const divInfo = getDivisionById(persona.division)
   const summary = (persona.description || persona.vibe || `Persona based on ${persona.name}`).trim()
@@ -480,21 +592,22 @@ function populateHostBotSelect(botsEnabled = true) {
   }
 
   const sorted = [...state.hostBots].sort((a, b) => {
-    const aReady = a.chatSessionId ? 1 : 0
-    const bReady = b.chatSessionId ? 1 : 0
+    const aReady = a.chatSessionId || a.hasChats ? 1 : 0
+    const bReady = b.chatSessionId || b.hasChats ? 1 : 0
     return bReady - aReady
   })
 
   for (const bot of sorted) {
+    const ready = Boolean(bot.chatSessionId || bot.hasChats)
     const option = document.createElement('option')
     option.value = bot.id
-    option.textContent = bot.chatSessionId
+    option.textContent = ready
       ? `${bot.name} (${bot.agent})`
       : `${bot.name} (${bot.agent} · 需先打开一次聊天)`
     el.hostBotSelect.appendChild(option)
   }
 
-  const firstReady = sorted.find((b) => b.chatSessionId)
+  const firstReady = sorted.find((b) => b.chatSessionId || b.hasChats)
   if (!firstReady) {
     el.hostBotHint.textContent =
       '提示：请先在 Orca 中点击打开所选 Bot 的聊天窗口一次，确保聊天会话已激活。'
@@ -525,6 +638,7 @@ async function openCreateBotModal() {
   el.botNameInput.value = persona.name.slice(0, 64)
   el.botSoulTextarea.value = buildDefaultSoulPreview(el.botNameInput.value, persona)
   el.botSoulTextarea.dataset.edited = 'false'
+  showModalFeedback('')
   el.modalError.hidden = true
   el.modalError.textContent = ''
   el.createModal.hidden = false
@@ -718,6 +832,36 @@ el.botNameInput.addEventListener('input', () => {
   }
 })
 
+el.copyCliBtn.addEventListener('click', async () => {
+  const command = buildCreateOfferCliCommandFromForm()
+  if (!command) return
+  el.modalError.hidden = true
+  const copied = await copyTextToClipboard(command)
+  if (copied) {
+    showModalFeedback('已复制 orca bot create --offer 命令，可在已有 Bot 的聊天终端中运行。')
+  } else {
+    el.modalError.textContent = '复制失败，请检查剪贴板权限。'
+    el.modalError.hidden = false
+  }
+})
+
+el.exportSoulBtn.addEventListener('click', async () => {
+  const content = el.botSoulTextarea.value
+  if (!content.trim()) return
+  el.modalError.hidden = true
+  try {
+    const result = await exportSoulMarkdownFile(content)
+    if (result?.status === 'cancelled') {
+      showModalFeedback('已取消导出 SOUL.md。')
+    } else {
+      showModalFeedback('已导出 SOUL.md 模板文件。')
+    }
+  } catch (error) {
+    el.modalError.textContent = `导出失败：${error instanceof Error ? error.message : String(error)}`
+    el.modalError.hidden = false
+  }
+})
+
 el.createBotForm.addEventListener('submit', async (event) => {
   event.preventDefault()
   if (state.creatingBot || !state.selectedPersonaDetail) return
@@ -739,6 +883,7 @@ el.createBotForm.addEventListener('submit', async (event) => {
   state.creatingBot = true
   el.modalSubmitBtn.disabled = true
   el.modalSubmitBtn.textContent = '发送中...'
+  showModalFeedback('')
   el.modalError.hidden = true
 
   try {
@@ -762,6 +907,8 @@ el.createBotForm.addEventListener('submit', async (event) => {
       kind: 'pending',
       message: `已向「${offer.hostBotName}」发送「${offer.proposedName}」的创建卡片！请在聊天中点击 Create bot 确认，插件正在等待并将在确认后自动写入完整 SOUL.md...`,
       openWorkspaceId: offer.hostWorkspaceId || null,
+      openBotName: offer.hostBotName || null,
+      openChatId: offer.hostChatId || null,
       openLabel: '查看卡片聊天',
       cancelWatchId: offer.offerWatchId
     })
@@ -820,6 +967,7 @@ if (window.orca?.plugin?.on) {
         kind: 'success',
         message: event.message,
         openWorkspaceId: event.opened ? null : event.folderWorkspaceId || null,
+        openBotName: event.opened ? null : event.botName || event.name || null,
         openLabel: '打开新 Bot'
       })
     } else if (event.status === 'cancelled') {

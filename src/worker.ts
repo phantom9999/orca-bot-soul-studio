@@ -11,6 +11,7 @@ import {
   fetchAvailableBotAgents,
   findNewlyCreatedOfferedBot,
   listOrcaBots,
+  openOrcaBotChat,
   proposeOrcaBotOffer,
   writePersonaSoulToBot
 } from './orca-bot.ts'
@@ -206,14 +207,18 @@ function startOfferCompletionWatch(options: {
       })
 
       let opened = false
-      if (openAfterCreate && matched.folderWorkspaceId && orca.host.has('workspace.open')) {
-        try {
-          await orca.host.call('workspace.open', { workspaceId: matched.folderWorkspaceId })
-          opened = true
-        } catch (err) {
-          orca.log(
-            `SOUL.md written but workspace.open failed: ${err instanceof Error ? err.message : String(err)}`
-          )
+      if (openAfterCreate) {
+        if (matched.folderWorkspaceId && orca.host.has('workspace.open')) {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: matched.folderWorkspaceId })
+            opened = true
+          } catch (err) {
+            orca.log(
+              `SOUL.md written but workspace.open failed: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        } else {
+          opened = await openOrcaBotChat({ userDataPath, botName: matched.name })
         }
       }
 
@@ -230,6 +235,7 @@ function startOfferCompletionWatch(options: {
         message: `已检测到新 Bot「${matched.name}」创建完成，完整人格已自动写入 ${soulPath}`,
         botId: matched.id,
         name: matched.name,
+        botName: matched.name,
         agent: matched.agent,
         folderWorkspaceId: matched.folderWorkspaceId,
         soulPath,
@@ -442,6 +448,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           `Offer posted but workspace.open failed: ${err instanceof Error ? err.message : String(err)}`
         )
       }
+    } else {
+      openedHostChat = await openOrcaBotChat({
+        userDataPath,
+        botName: offer.hostBot.name,
+        chatId: offer.hostChatId
+      })
     }
 
     const offerWatchId = randomUUID()
@@ -476,6 +488,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       hostBotId: offer.hostBot.id,
       hostBotName: offer.hostBot.name,
       hostWorkspaceId: offer.hostBot.folderWorkspaceId,
+      hostChatId: offer.hostChatId,
       openedHostChat
     }
   })
@@ -487,15 +500,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true }
   })
 
-  orca.panels.handle<{ workspaceId?: string }, { opened: boolean }>('bot.open', async (input) => {
-    if (!input?.workspaceId) {
-      throw new Error('缺少工作区 ID。')
+  orca.panels.handle<
+    { workspaceId?: string; botName?: string; chatId?: string },
+    { opened: boolean }
+  >('bot.open', async (input) => {
+    if (input?.workspaceId && orca.host.has('workspace.open')) {
+      await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+      return { opened: true }
     }
-    if (!orca.host.has('workspace.open')) {
-      return { opened: false }
+    if (input?.botName) {
+      const opened = await openOrcaBotChat({
+        userDataPath,
+        botName: input.botName,
+        chatId: input.chatId
+      })
+      return { opened }
     }
-    await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-    return { opened: true }
+    throw new Error('缺少工作区或 Bot 信息。')
   })
 
   orca.commands.register('syncCatalog', async () => {

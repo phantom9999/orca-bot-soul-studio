@@ -981,6 +981,26 @@ textarea {
   resize: vertical;
 }
 
+.modal-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inline-feedback {
+  padding: 7px 10px;
+  border-radius: calc(var(--radius) - 2px);
+  border: 1px solid #22c55e;
+  background: rgba(34, 197, 94, 0.12);
+  color: var(--fg);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.inline-feedback[hidden] {
+  display: none;
+}
+
 .inline-error {
   padding: 8px 10px;
   border-radius: calc(var(--radius) - 2px);

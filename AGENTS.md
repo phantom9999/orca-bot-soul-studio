@@ -1,8 +1,6 @@
 # Repository Agent Guidelines (`orca-bot-soul-studio`)
 
-> 本文档为本仓库的统一 AI Agent 规范源文件，供 **Codex**（读取 `AGENTS.md`）、**Antigravity / Gemini CLI**（读取 `AGENTS.md` / `GEMINI.md`）与 **Claude Code**（通过软链 `CLAUDE.md -> AGENTS.md` 读取）共同遵守。
->
-> 请仅修改 `AGENTS.md`，不要解除 `CLAUDE.md` 和 `GEMINI.md` 的相对软链关系。
+> 本文档为本仓库的统一 AI Agent 规范源文件（`AGENTS.md`）。由于 Orca 插件校验器（`validatePluginInstallTree`）禁止插件内容包含软链接（`symlink not allowed in plugin content`），本仓库不保留 `CLAUDE.md`、`GEMINI.md` 软链。
 
 ---
 

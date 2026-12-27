@@ -142,7 +142,7 @@
           </div>
           <form id="create-bot-form" class="modal-form">
             <p class="modal-hint">
-              插件将向你选定的已有 Bot 聊天发送 Orca 官方「Create bot」确认卡片；点击卡片确认后，完整人格提示词会自动写入新 Bot 的 <code>SOUL.md</code>。
+              插件通过公开的 <code>orca</code> CLI（<code>orca bot create --offer</code>）向你选定的已有 Bot 聊天发送 Orca 官方「Create bot」确认卡片；点击卡片确认后，完整人格提示词会自动写入新 Bot 的 <code>SOUL.md</code>。也可使用下方按钮直接复制命令或导出 <code>SOUL.md</code>。
             </p>
 
             <div class="form-field">
@@ -182,6 +182,16 @@
               <textarea id="bot-soul-textarea" rows="10" spellcheck="false"></textarea>
             </details>
 
+            <div class="modal-fallback-actions">
+              <button id="copy-cli-btn" class="btn btn-secondary btn-sm" type="button">
+                复制 CLI 命令
+              </button>
+              <button id="export-soul-btn" class="btn btn-secondary btn-sm" type="button">
+                导出 SOUL.md
+              </button>
+            </div>
+
+            <div id="modal-feedback" class="inline-feedback" hidden></div>
             <div id="modal-error" class="inline-error" hidden></div>
 
             <div class="modal-footer">
